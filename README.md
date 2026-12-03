@@ -10,11 +10,13 @@
 
 ```bash
 make check
-mkdir -p .study_state/bin
-go build -trimpath -buildvcs=false -o .study_state/bin/study-keychain ./cmd/study-keychain
-go build -trimpath -buildvcs=false -o .study_state/bin/study-monitor ./cmd/study-monitor
-cp config.example.toml study_data.local.toml
+make install STATE_DIR=.study_state
+if [ ! -e study_data.local.toml ]; then
+  (umask 077 && cp -n config.example.toml study_data.local.toml)
+fi
 ```
+
+`STATE_DIR=.study_state` задаёт каталог отдельной установки. Внутри рабочего пространства Study используй `make install` без переопределения, чтобы установить сборщик в `../.study_state/bin`.
 
 Отредактируйте локальную конфигурацию. Токены и пароли храните в Keychain. JSON клиента OAuth должен оставаться в `.study_state/credentials/`. Helper нельзя пересобирать при каждом запуске: его стабильная идентичность нужна для доступа к Keychain без окон подтверждения.
 

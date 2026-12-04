@@ -85,14 +85,18 @@ func TestOSRunnerProcess(t *testing.T) {
 }
 
 type fakeRunner struct {
-	stdout string
-	stderr string
-	err    error
-	calls  [][]string
+	stdout      string
+	stderr      string
+	err         error
+	calls       [][]string
+	writeReport func()
 }
 
 func (f *fakeRunner) Run(_ context.Context, dir, name string, args ...string) (string, string, error) {
 	f.calls = append(f.calls, append([]string{dir, name}, args...))
+	if f.writeReport != nil {
+		f.writeReport()
+	}
 	return f.stdout, f.stderr, f.err
 }
 
@@ -254,10 +258,8 @@ func TestNetologyUsesFreshStructuredDeltaAndCurrentModuleScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(state, "netology-latest.json"), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runner := &fakeRunner{}
+	path := filepath.Join(state, "netology-latest.json")
+	runner := &fakeRunner{writeReport: func() { writeLMSReport(t, path, data) }}
 	result, err := SyncNetology(context.Background(), cfg, runner, false)
 	if err != nil || result.Source != "netology" || result.Status != "baseline" || !result.NeedsAnalysis ||
 		!result.AnalysisDecisionKnown || len(result.RequiredEvidence) != 1 || result.RequiredEvidence[0] != evidence {
@@ -281,10 +283,9 @@ func TestSmartLMSUsesFreshStructuredDeltaForAnalysis(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json"), data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			result, err := SyncSmartLMS(context.Background(), cfg, &fakeRunner{stdout: "unstructured harvester logs"}, false)
+			path := filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json")
+			runner := &fakeRunner{stdout: "unstructured harvester logs", writeReport: func() { writeLMSReport(t, path, data) }}
+			result, err := SyncSmartLMS(context.Background(), cfg, runner, false)
 			if err != nil || result.Status != status || result.NeedsAnalysis != wantAnalysis || !result.AnalysisDecisionKnown {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -299,12 +300,12 @@ func TestSmartLMSRejectsMissingStaleOrIncompleteDelta(t *testing.T) {
 		`{"status":"no-changes","subject_count":1}`,
 	} {
 		cfg := config.Config{Updates: config.Updates{StateDir: t.TempDir()}, SmartLMS: config.SmartLMS{Courses: []config.SmartLMSCourse{{Slug: "databases"}}}}
+		runner := &fakeRunner{}
 		if report != "" {
-			if err := os.WriteFile(filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json"), []byte(report), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			path := filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json")
+			runner.writeReport = func() { writeLMSReport(t, path, []byte(report)) }
 		}
-		result, err := SyncSmartLMS(context.Background(), cfg, &fakeRunner{}, false)
+		result, err := SyncSmartLMS(context.Background(), cfg, runner, false)
 		if err == nil || result.Status != "failed" {
 			t.Fatalf("report=%s result=%+v err=%v", report, result, err)
 		}
@@ -332,14 +333,56 @@ func TestSmartLMSRequiresFreshCatalogWhenEnabled(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json"), data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			result, _ := SyncSmartLMS(context.Background(), cfg, &fakeRunner{}, false)
+			path := filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json")
+			runner := &fakeRunner{writeReport: func() { writeLMSReport(t, path, data) }}
+			result, _ := SyncSmartLMS(context.Background(), cfg, runner, false)
 			if result.Status != tc.wantStatus {
 				t.Fatalf("result=%+v, want %s", result, tc.wantStatus)
 			}
 		})
+	}
+}
+
+func TestSmartLMSRequiresReportReplacement(t *testing.T) {
+	state := t.TempDir()
+	cfg := config.Config{
+		Updates:  config.Updates{StateDir: state},
+		SmartLMS: config.SmartLMS{Courses: []config.SmartLMSCourse{{Slug: "course"}}},
+	}
+	path := filepath.Join(state, "smart_lms-latest.json")
+	// The receipt's second-resolution timestamp must pass the age check even across a clock tick.
+	stamp := time.Now().UTC().Add(time.Second).Truncate(time.Second)
+	data := fmt.Appendf(nil, `{"status":"no-changes","generated_at":%q,"subject_count":1,"needs_analysis":false,"coverage_status":"complete","coverage":{"course":{"version":1,"status":"complete","remaining_urls":[]}}}`, stamp.Format(time.RFC3339))
+	writeLMSReport(t, path, data)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := SyncSmartLMS(context.Background(), cfg, &fakeRunner{}, false)
+	if err == nil || result.Status != "failed" || result.AnalysisDecisionKnown || !strings.Contains(result.Detail, "report was not replaced") {
+		t.Fatalf("silently reused report: result=%+v err=%v", result, err)
+	}
+
+	runner := &fakeRunner{writeReport: func() {
+		writeLMSReport(t, path, data)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	result, err = SyncSmartLMS(context.Background(), cfg, runner, false)
+	if err != nil || result.Status != "no-changes" || !result.AnalysisDecisionKnown || result.NeedsAnalysis {
+		t.Fatalf("identical replacement rejected: result=%+v err=%v", result, err)
+	}
+}
+
+func writeLMSReport(t *testing.T, path string, body []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -396,10 +439,9 @@ func TestSmartLMSRetainsConfirmedPartialDeltaDespiteCollectorExit(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json"), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		result, err := SyncSmartLMS(context.Background(), cfg, &fakeRunner{err: errors.New("exit status 1")}, false)
+		path := filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json")
+		runner := &fakeRunner{err: errors.New("exit status 1"), writeReport: func() { writeLMSReport(t, path, data) }}
+		result, err := SyncSmartLMS(context.Background(), cfg, runner, false)
 		if err == nil || result.Status != "incomplete" || result.NeedsAnalysis != needsAnalysis || !result.AnalysisDecisionKnown || len(result.RequiredEvidence) != len(paths) || !strings.Contains(result.Detail, "1 remaining") {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}

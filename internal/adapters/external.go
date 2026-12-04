@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,13 +185,19 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 	if dryRun {
 		mode = "--dry-run"
 	}
+	reportPath := filepath.Join(cfg.Updates.StateDir, source+"-latest.json")
+	previous, previousErr := os.Stat(reportPath)
 	started := time.Now().UTC().Truncate(time.Second)
 	stdout, stderr, runErr := runner.Run(ctx, filepath.Dir(cfg.ConfigPath), cfg.Paths.StudyData, "--config", cfg.ConfigPath, "sync", source, mode)
 	result := Result{Source: source, Status: "ok", Detail: fmt.Sprintf("%d configured courses synchronized", len(courses)), Output: strings.TrimSpace(stdout)}
 	if dryRun {
 		return result, runErr
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.Updates.StateDir, source+"-latest.json"))
+	var data []byte
+	err := previousErr
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		data, err = readNewLMSReport(reportPath, previous)
+	}
 	var report struct {
 		Status         string    `json:"status"`
 		GeneratedAt    time.Time `json:"generated_at"`
@@ -283,4 +290,21 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 		return result, runErr
 	}
 	return result, nil
+}
+
+func readNewLMSReport(path string, previous os.FileInfo) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// Study Data atomically replaces the report file, even when its bytes are unchanged.
+	if previous != nil && os.SameFile(previous, current) {
+		return nil, errors.New("report was not replaced during this sync")
+	}
+	return io.ReadAll(file)
 }

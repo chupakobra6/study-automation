@@ -6,7 +6,7 @@
 
 ## Сборка и проверка
 
-Нужны Go 1.27.2 и macOS: helper учётных данных использует macOS Keychain. Сборка закреплена в `go.mod`; стандартный `GOTOOLCHAIN=auto` загружает её при необходимости.
+Нужны Go, macOS и [инструменты командной строки Xcode](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/). Для сборки `study-keychain` нужны системный C-компилятор и включённый cgo (`CGO_ENABLED=1`). Версия Go закреплена в `go.mod`. Стандартный `GOTOOLCHAIN=auto` загружает её при необходимости.
 
 ```bash
 make check
@@ -27,6 +27,20 @@ fi
 ```
 
 Для Gmail используются узкие поисковые запросы и разрешение `gmail.readonly`. Приложение не отправляет и не удаляет письма через Gmail API. Для постоянного фонового доступа OAuth-приложение должно иметь статус **In production**: External/Testing ограничивает авторизацию и refresh token семью днями. После перехода получите новый токен и проверьте сбор из свежего процесса. См. [правила Google OAuth](https://developers.google.com/identity/protocols/oauth2#expiration).
+
+<a id="existing-keychain-access"></a>
+
+### Доступ к существующей записи Keychain
+
+При `locked` сначала разблокируйте связку ключей macOS. Если фоновая проверка существующей записи возвращает `interaction-required` или `access-denied`, выполните команду в интерактивном терминале. Подставьте путь к установленному помощнику, имя учётной записи и сервис из настроек приложения.
+
+```bash
+"/absolute/path/to/study-keychain" --authorize <<'JSON'
+{"operation":"check","account":"<account>","service":"<service>"}
+JSON
+```
+
+Если macOS запрашивает подтверждение, разрешите доступ для этого помощника. Ответ `"authorized":true` подтверждает доступ к указанной записи из нового фонового процесса. Затем повторите обычную проверку в приложении, которое читает пароль. При `not-found` создайте запись штатной командой этого приложения.
 
 ## Адаптеры и границы
 

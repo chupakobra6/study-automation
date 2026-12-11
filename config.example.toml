@@ -19,4 +19,12 @@ chats = []
 courses = []
 
 [netology]
+# Optional program catalog, checked even with an empty module list.
+# catalog_url = "https://netology.ru/profile/program/PROGRAM/schedule/all"
 courses = []
+
+[club404]
+# Enable after authorizing a dedicated browser profile. With catalog enabled,
+# subjects may add sections not shown in the catalog; otherwise it is an allowlist.
+catalog = false
+subjects = []

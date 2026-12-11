@@ -84,7 +84,8 @@ type SmartLMSCourse struct {
 }
 
 type Netology struct {
-	Courses []SmartLMSCourse `toml:"courses"`
+	Courses    []SmartLMSCourse `toml:"courses"`
+	CatalogURL string           `toml:"catalog_url"`
 }
 
 type Gmail struct {
@@ -222,7 +223,7 @@ func Load(path string) (Config, error) {
 	cfg.Schedule.StateDir = resolve(base, defaultString(cfg.Schedule.StateDir, filepath.Join(cfg.Paths.StateDir, "schedule")))
 	cfg.Schedule.Checkpoint = resolve(base, defaultString(cfg.Schedule.Checkpoint, filepath.Join(cfg.Paths.StateDir, "checkpoints", "schedule.json")))
 	cfg.Schedule.LatestReport = resolve(base, defaultString(cfg.Schedule.LatestReport, filepath.Join(cfg.Updates.StateDir, "schedule-latest.md")))
-	if len(cfg.Club404.Subjects) > 0 {
+	if cfg.Club404.Enabled() {
 		cfg.Club404.Profile = resolve(base, defaultString(cfg.Club404.Profile, filepath.Join(cfg.Paths.StateDir, "club404", "browser-profile")))
 		cfg.Club404.StateDir = resolve(base, defaultString(cfg.Club404.StateDir, filepath.Join(cfg.Paths.StateDir, "club404")))
 		cfg.Club404.Checkpoint = resolve(base, defaultString(cfg.Club404.Checkpoint, filepath.Join(cfg.Club404.StateDir, "checkpoint.json")))

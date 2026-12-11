@@ -299,7 +299,7 @@ func collectPeriodRecords(cfg config.Config, start, end time.Time, configPath st
 		{"github", cfg.GitHub.Checkpoint},
 		{"manual", filepath.Join(cfg.Paths.StateDir, "manual", "checkpoint.json")},
 	}
-	if len(cfg.Club404.Subjects) > 0 {
+	if cfg.Club404.Enabled() {
 		snapshots = append(snapshots, struct{ source, path string }{"club404", cfg.Club404.Checkpoint})
 	}
 	for _, item := range snapshots {

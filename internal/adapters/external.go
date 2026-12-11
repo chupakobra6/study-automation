@@ -174,11 +174,11 @@ func SyncSmartLMS(ctx context.Context, cfg config.Config, runner CommandRunner, 
 }
 
 func SyncNetology(ctx context.Context, cfg config.Config, runner CommandRunner, dryRun bool) (Result, error) {
-	return syncLMS(ctx, cfg, runner, dryRun, "netology", "Netology", cfg.Netology.Courses, false)
+	return syncLMS(ctx, cfg, runner, dryRun, "netology", "Netology", cfg.Netology.Courses, cfg.Netology.CatalogURL != "")
 }
 
 func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRun bool, source, label string, courses []config.SmartLMSCourse, catalogScan bool) (Result, error) {
-	if len(courses) == 0 {
+	if len(courses) == 0 && (source != "netology" || !catalogScan) {
 		return Result{Source: source, Status: "paused", Detail: "0 configured courses"}, nil
 	}
 	mode := "--apply"
@@ -235,7 +235,7 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 		}
 		if catalogScan {
 			if report.Catalog.Status != "complete" && report.Catalog.Status != "unknown" {
-				err = errors.New("missing or invalid Smart LMS catalog coverage")
+				err = fmt.Errorf("missing or invalid %s catalog coverage", label)
 			} else if report.Catalog.Status == "unknown" {
 				coverageStatus = "unknown"
 			}

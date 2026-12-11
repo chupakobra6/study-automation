@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 )
 
 type Config struct {
+	Catalog      bool     `toml:"catalog"`
 	Subjects     []string `toml:"subjects"`
 	Profile      string   `toml:"profile"`
 	StateDir     string   `toml:"state_dir"`
@@ -48,6 +50,7 @@ type item struct {
 type export struct {
 	Version  int      `json:"version"`
 	BaseURL  string   `json:"base_url"`
+	Catalog  bool     `json:"catalog"`
 	Subjects []string `json:"subjects"`
 	Counts   struct {
 		Subjects  int `json:"subjects"`
@@ -58,27 +61,43 @@ type export struct {
 }
 
 type checkpoint struct {
-	Version int             `json:"version"`
-	Items   map[string]item `json:"items"`
+	Version  int             `json:"version"`
+	Subjects []string        `json:"subjects"`
+	Items    map[string]item `json:"items"`
 }
 
 func Validate(cfg Config) error {
-	if len(cfg.Subjects) == 0 || cfg.Profile == "" || cfg.StateDir == "" || cfg.Checkpoint == "" || cfg.LatestReport == "" {
-		return errors.New("club404 needs subjects, profile, state, checkpoint and report paths")
+	if !cfg.Enabled() || cfg.Profile == "" || cfg.StateDir == "" || cfg.Checkpoint == "" || cfg.LatestReport == "" {
+		return errors.New("club404 needs catalog or subjects, profile, state, checkpoint and report paths")
 	}
 	seen := map[string]bool{}
 	for _, slug := range cfg.Subjects {
 		if slug == "" || seen[slug] {
 			return errors.New("club404 subjects must be unique nonempty slugs")
 		}
-		for _, r := range slug {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
-				return errors.New("club404 subject slug contains an invalid character")
-			}
+		if !validSubject(slug) {
+			return errors.New("club404 subject slug contains an invalid character")
 		}
 		seen[slug] = true
 	}
 	return nil
+}
+
+func (cfg Config) Enabled() bool {
+	return cfg.Catalog || len(cfg.Subjects) > 0
+}
+
+func (cfg Config) Scope() string {
+	if cfg.Catalog {
+		return fmt.Sprintf("course catalog; %d explicitly included subjects", len(cfg.Subjects))
+	}
+	return fmt.Sprintf("%d configured subjects", len(cfg.Subjects))
+}
+
+func validSubject(slug string) bool {
+	return slug != "" && strings.IndexFunc(slug, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-'
+	}) < 0
 }
 
 func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now time.Time) (result monitor.Result, err error) {
@@ -95,6 +114,9 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 	}
 	scanPath := filepath.Join(cfg.StateDir, "scan.json")
 	args := []string{"club404-export", "--headless", "--profile", cfg.Profile, "--out", scanPath}
+	if cfg.Catalog {
+		args = append(args, "--catalog")
+	}
 	for _, subject := range cfg.Subjects {
 		args = append(args, "--subject", subject)
 	}
@@ -113,7 +135,7 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 		result.Detail = "club404 scan output is invalid"
 		return result, err
 	}
-	if err := validateExport(current, cfg.Subjects); err != nil {
+	if err := validateExport(current, cfg); err != nil {
 		result.Detail = err.Error()
 		return result, err
 	}
@@ -129,56 +151,73 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 		return result, readErr
 	}
 	baseline := errors.Is(readErr, os.ErrNotExist)
-	next := checkpoint{Version: 1, Items: map[string]item{}}
+	if previous.Subjects == nil {
+		// Old checkpoints only record subjects that had at least one item.
+		for _, old := range previous.Items {
+			if !slices.Contains(previous.Subjects, old.Subject) {
+				previous.Subjects = append(previous.Subjects, old.Subject)
+			}
+		}
+	}
+	next := checkpoint{Version: 1, Subjects: current.Subjects, Items: map[string]item{}}
 	for _, item := range current.Items {
 		next.Items[item.URL] = item
 	}
 	var changes []string
 	var evidence []string
-	if !baseline {
-		urls := make([]string, 0, len(next.Items))
-		for url := range next.Items {
-			urls = append(urls, url)
-		}
-		sort.Strings(urls)
-		for _, url := range urls {
-			item := next.Items[url]
-			old, exists := previous.Items[url]
-			if exists && digest(item) == digest(old) {
-				continue
-			}
-			label := "Updated"
-			if !exists {
-				label = "New"
-			}
-			path := filepath.Join(cfg.StateDir, "evidence", digest(item)+".md")
-			if err := writeAtomic(path, []byte(renderItem(item))); err != nil {
-				result.Detail = "club404 evidence write failed"
-				return result, err
-			}
-			changes = append(changes, fmt.Sprintf("- %s %s: [%s](%s); evidence: `%s`", label, item.Kind, item.Title, url, path))
-			evidence = append(evidence, path)
-		}
-		for url, old := range previous.Items {
-			if _, exists := next.Items[url]; !exists {
-				path := filepath.Join(cfg.StateDir, "evidence", "removed-"+digest(old)+".md")
-				if err := writeAtomic(path, []byte("Removed from the current club404 scan; verify in the primary source.\n\n"+renderItem(old))); err != nil {
-					result.Detail = "club404 removed-item evidence write failed"
-					return result, err
-				}
-				changes = append(changes, fmt.Sprintf("- Removed %s: [%s](%s); previous evidence: `%s`; verify in primary source", old.Kind, old.Title, url, path))
-				evidence = append(evidence, path)
-			}
-		}
-		sort.Strings(changes)
+	urls := make([]string, 0, len(next.Items))
+	for url := range next.Items {
+		urls = append(urls, url)
 	}
+	sort.Strings(urls)
+	for _, url := range urls {
+		item := next.Items[url]
+		old, exists := previous.Items[url]
+		if exists && digest(item) == digest(old) {
+			continue
+		}
+		label := "Updated"
+		if !exists {
+			label = "New"
+			if !slices.Contains(previous.Subjects, item.Subject) {
+				label = "First observed"
+			}
+		}
+		path := filepath.Join(cfg.StateDir, "evidence", digest(item)+".md")
+		if err := writeAtomic(path, []byte(renderItem(item))); err != nil {
+			result.Detail = "club404 evidence write failed"
+			return result, err
+		}
+		changes = append(changes, fmt.Sprintf("- %s %s: [%s](%s); evidence: `%s`", label, item.Kind, item.Title, url, path))
+		evidence = append(evidence, path)
+	}
+	for url, old := range previous.Items {
+		if _, exists := next.Items[url]; exists || !slices.Contains(next.Subjects, old.Subject) {
+			continue
+		}
+		path := filepath.Join(cfg.StateDir, "evidence", "removed-"+digest(old)+".md")
+		if err := writeAtomic(path, []byte("Removed from the current club404 scan; verify in the primary source.\n\n"+renderItem(old))); err != nil {
+			result.Detail = "club404 removed-item evidence write failed"
+			return result, err
+		}
+		changes = append(changes, fmt.Sprintf("- Removed %s: [%s](%s); previous evidence: `%s`; verify in primary source", old.Kind, old.Title, url, path))
+		evidence = append(evidence, path)
+	}
+	sort.Strings(changes)
+	var outOfScope []string
+	for _, slug := range previous.Subjects {
+		if !slices.Contains(next.Subjects, slug) {
+			outOfScope = append(outOfScope, slug)
+		}
+	}
+	sort.Strings(outOfScope)
 	status := "no-changes"
 	if baseline {
 		status = "baseline"
 	} else if len(changes) > 0 {
 		status = "delta"
 	}
-	report := renderReport(now, current, status, changes)
+	report := renderReport(now, current, status, changes, outOfScope)
 	if err := writeAtomic(cfg.LatestReport, []byte(report)); err != nil {
 		result.Detail = "club404 report write failed"
 		return result, err
@@ -192,7 +231,7 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 		return result, err
 	}
 	result.Status = status
-	result.Detail = fmt.Sprintf("%d subjects; %d tasks; %d materials; %d changes", current.Counts.Subjects, current.Counts.Tasks, current.Counts.Materials, len(changes))
+	result.Detail = fmt.Sprintf("%d subjects; %d tasks; %d materials; %d review items", current.Counts.Subjects, current.Counts.Tasks, current.Counts.Materials, len(changes))
 	result.Added = len(changes)
 	result.RequiredEvidence = evidence
 	result.Attachments = len(evidence)
@@ -201,25 +240,26 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 	return result, nil
 }
 
-func validateExport(current export, subjects []string) error {
-	if current.Version != 1 || current.BaseURL != "https://club404.ru" || current.Counts.Subjects != len(subjects) || len(current.Subjects) != len(subjects) || len(current.Items) == 0 || len(current.Items) != current.Counts.Tasks+current.Counts.Materials {
+func validateExport(current export, cfg Config) error {
+	if current.Version != 1 || current.BaseURL != "https://club404.ru" || current.Catalog != cfg.Catalog || current.Counts.Subjects == 0 || current.Counts.Subjects != len(current.Subjects) || len(current.Items) == 0 || len(current.Items) != current.Counts.Tasks+current.Counts.Materials {
 		return errors.New("club404 scan is incomplete or has an unexpected schema")
 	}
+	if !cfg.Catalog && len(current.Subjects) != len(cfg.Subjects) {
+		return errors.New("club404 scan does not match the configured subjects")
+	}
 	allowed := map[string]bool{}
-	for _, slug := range subjects {
+	for _, slug := range current.Subjects {
+		if !validSubject(slug) || allowed[slug] {
+			return errors.New("club404 scan includes an invalid or repeated subject")
+		}
 		allowed[slug] = true
 	}
-	seen := map[string]bool{}
-	for _, slug := range current.Subjects {
+	for _, slug := range cfg.Subjects {
 		if !allowed[slug] {
-			return errors.New("club404 scan includes an unconfigured subject")
+			return errors.New("club404 scan is missing a configured subject")
 		}
-		if seen[slug] {
-			return errors.New("club404 scan repeats a subject")
-		}
-		seen[slug] = true
 	}
-	seen = map[string]bool{}
+	seen := map[string]bool{}
 	tasks, materials := 0, 0
 	for _, item := range current.Items {
 		if item.DescriptionMissing && item.Kind != "task" {
@@ -268,12 +308,15 @@ func renderItem(item item) string {
 	return b.String()
 }
 
-func renderReport(now time.Time, current export, status string, changes []string) string {
+func renderReport(now time.Time, current export, status string, changes, outOfScope []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# club404 — secondary study source\n\nCollected: %s\nStatus: %s\nSubjects: %d\nTasks: %d\nMaterials: %d\n\n", now.Format(time.RFC3339), status, current.Counts.Subjects, current.Counts.Tasks, current.Counts.Materials)
 	fmt.Fprint(&b, "Dates, completion and obligations on this student-run platform require confirmation in LMS, Netology, official schedule, teacher messages or GitHub. A club404 status is not the user's submission status. Content may cover another group.\n\n")
+	if len(outOfScope) > 0 {
+		fmt.Fprintf(&b, "Subjects outside the current scan: %s. Their pages were not checked for removal.\n\n", strings.Join(outOfScope, ", "))
+	}
 	if len(changes) > 0 {
-		fmt.Fprint(&b, "## Changes\n\n")
+		fmt.Fprint(&b, "## Review items\n\nFirst observed means present when a subject enters coverage, not newly published. Review for current obligations without reporting old cards as news.\n\n")
 		for _, change := range changes {
 			fmt.Fprintln(&b, change)
 		}

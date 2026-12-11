@@ -144,13 +144,13 @@ func runDoctor(ctx context.Context, args []string) error {
 		rows = append(rows, doctorRow{Status: "blocked", Label: "Netology", Detail: "hse-lms-harvest project is missing"})
 	}
 	clubReady := true
-	if len(cfg.Club404.Subjects) > 0 {
+	if cfg.Club404.Enabled() {
 		clubErr := club404.Validate(cfg.Club404)
 		if clubErr == nil {
 			_, clubErr = os.Stat(filepath.Join(cfg.Paths.HSELMSHarvest, ".venv", "bin", "hse-lms-harvest"))
 		}
 		clubReady = clubErr == nil
-		detail := fmt.Sprintf("%d configured subjects; login and coverage verified by sync", len(cfg.Club404.Subjects))
+		detail := cfg.Club404.Scope() + "; login and coverage verified by sync"
 		if clubErr != nil {
 			detail = clubErr.Error()
 		}
@@ -327,7 +327,7 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 			fmt.Printf("smart_lms: %d configured courses\n", len(cfg.SmartLMS.Courses))
 		}
 		fmt.Printf("netology: %d configured current modules\n", len(cfg.Netology.Courses))
-		fmt.Printf("club404: %d configured subjects\n", len(cfg.Club404.Subjects))
+		fmt.Printf("club404: %s\n", cfg.Club404.Scope())
 		fmt.Printf("github: %d repositories, %d projects\nmanual: %s\nqueue: %s\n", len(cfg.GitHub.Repositories), len(cfg.GitHub.Projects), cfg.Manual.InboxDir, cfg.Monitoring.QueueDir)
 		fmt.Printf("combined report: %s\n", cfg.Monitoring.LatestReport)
 		return nil
@@ -377,7 +377,7 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 			return githubstudy.Sync(ctx, cfg.GitHub, githubstudy.Client{}, time.Now())
 		}})
 	}
-	if len(cfg.Club404.Subjects) > 0 {
+	if cfg.Club404.Enabled() {
 		sources = append(sources, monitor.Source{Name: "club404", ReportPath: cfg.Club404.LatestReport, Timeout: 12 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
 			return club404.Sync(ctx, cfg.Club404, cfg.Paths.HSELMSHarvest, runner, time.Now())
 		}})

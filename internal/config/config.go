@@ -77,10 +77,25 @@ type SmartLMS struct {
 	CatalogScan bool             `toml:"catalog_scan"`
 }
 
+func (s SmartLMS) Scope() string {
+	forums := 0
+	for _, target := range s.Courses {
+		if target.Kind == "announcement_forum" {
+			forums++
+		}
+	}
+	courses := fmt.Sprintf("%d configured courses", len(s.Courses)-forums)
+	if forums > 0 {
+		return fmt.Sprintf("%s and %d announcement forums", courses, forums)
+	}
+	return courses
+}
+
 type SmartLMSCourse struct {
 	Slug  string `toml:"slug"`
 	Title string `toml:"title"`
 	URL   string `toml:"url"`
+	Kind  string `toml:"kind"`
 }
 
 type Netology struct {

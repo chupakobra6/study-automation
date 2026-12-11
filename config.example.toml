@@ -16,6 +16,7 @@ expected_user_id = 0
 chats = []
 
 [smart_lms]
+# For a direct read-only announcement forum, include url and kind = "announcement_forum".
 courses = []
 
 [netology]

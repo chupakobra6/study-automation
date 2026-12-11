@@ -170,7 +170,11 @@ func SyncTelegram(ctx context.Context, cfg config.Config, runner CommandRunner, 
 }
 
 func SyncSmartLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRun bool) (Result, error) {
-	return syncLMS(ctx, cfg, runner, dryRun, "smart_lms", "Smart LMS", cfg.SmartLMS.Courses, cfg.SmartLMS.CatalogScan)
+	result, err := syncLMS(ctx, cfg, runner, dryRun, "smart_lms", "Smart LMS", cfg.SmartLMS.Courses, cfg.SmartLMS.CatalogScan)
+	if err == nil && result.Status != "paused" {
+		result.Detail = cfg.SmartLMS.Scope() + " synchronized"
+	}
+	return result, err
 }
 
 func SyncNetology(ctx context.Context, cfg config.Config, runner CommandRunner, dryRun bool) (Result, error) {

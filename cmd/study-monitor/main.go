@@ -123,7 +123,7 @@ func runDoctor(ctx context.Context, args []string) error {
 	if len(cfg.SmartLMS.Courses) == 0 {
 		rows = append(rows, doctorRow{Status: "paused", Label: "Smart LMS", Detail: "0 configured courses"})
 	} else if info, err := os.Stat(cfg.Paths.HSELMSHarvest); err == nil && info.IsDir() {
-		rows = append(rows, doctorRow{Status: "ok", Label: "Smart LMS", Detail: fmt.Sprintf("%d configured courses", len(cfg.SmartLMS.Courses))})
+		rows = append(rows, doctorRow{Status: "ok", Label: "Smart LMS", Detail: cfg.SmartLMS.Scope()})
 	} else {
 		lmsReady = false
 		rows = append(rows, doctorRow{Status: "blocked", Label: "Smart LMS", Detail: "hse-lms-harvest project is missing"})
@@ -324,7 +324,7 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 		if len(cfg.SmartLMS.Courses) == 0 {
 			fmt.Println("smart_lms: paused: 0 configured courses")
 		} else {
-			fmt.Printf("smart_lms: %d configured courses\n", len(cfg.SmartLMS.Courses))
+			fmt.Printf("smart_lms: %s\n", cfg.SmartLMS.Scope())
 		}
 		fmt.Printf("netology: %d configured current modules\n", len(cfg.Netology.Courses))
 		fmt.Printf("club404: %s\n", cfg.Club404.Scope())

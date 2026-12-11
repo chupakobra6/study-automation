@@ -363,7 +363,7 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 			result, err := adapters.SyncTelegram(ctx, cfg, runner, false)
 			return monitor.Result{Source: result.Source, Status: result.Status, Detail: result.Detail, Added: result.Added, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "telegram-latest.md")}, err
 		}},
-		{Name: "smart_lms", ReportPath: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md"), Timeout: 12 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
+		{Name: "smart_lms", ReportPath: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md"), Timeout: 35 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
 			result, err := adapters.SyncSmartLMS(ctx, cfg, runner, false)
 			return monitor.Result{Source: result.Source, Status: result.Status, Detail: result.Detail, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md")}, err
 		}},

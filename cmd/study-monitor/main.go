@@ -149,6 +149,11 @@ func runDoctor(ctx context.Context, args []string) error {
 		if clubErr == nil {
 			_, clubErr = os.Stat(filepath.Join(cfg.Paths.HSELMSHarvest, ".venv", "bin", "hse-lms-harvest"))
 		}
+		if clubErr == nil && cfg.Club404.APIBackup {
+			if _, err := store.Get(ctx, club404.APIAccount, "codex-study-lms"); err != nil {
+				clubErr = errors.New("club404 API backup credential unavailable")
+			}
+		}
 		clubReady = clubErr == nil
 		detail := cfg.Club404.Scope() + "; login and coverage verified by sync"
 		if clubErr != nil {
@@ -378,8 +383,10 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 		}})
 	}
 	if cfg.Club404.Enabled() {
-		sources = append(sources, monitor.Source{Name: "club404", ReportPath: cfg.Club404.LatestReport, Timeout: 12 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
-			return club404.Sync(ctx, cfg.Club404, cfg.Paths.HSELMSHarvest, runner, time.Now())
+		sources = append(sources, monitor.Source{Name: "club404", ReportPath: cfg.Club404.LatestReport, Timeout: 13 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
+			return club404.SyncWithBackup(ctx, cfg.Club404, cfg.Paths.HSELMSHarvest, runner, time.Now(), func(ctx context.Context) (string, error) {
+				return (credentials.Helper{Path: cfg.Paths.CredentialHelper}).Get(ctx, club404.APIAccount, "codex-study-lms")
+			})
 		}})
 	}
 	sources = append(sources, manualSource(cfg))

@@ -19,6 +19,7 @@ import (
 )
 
 type Config struct {
+	APIBackup    bool     `toml:"api_backup"`
 	Catalog      bool     `toml:"catalog"`
 	Subjects     []string `toml:"subjects"`
 	Profile      string   `toml:"profile"`
@@ -110,7 +111,7 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 	if info, statErr := os.Stat(binary); statErr != nil || !info.Mode().IsRegular() {
 		err := errors.New("club404 browser adapter is missing")
 		result.Detail = err.Error()
-		return result, err
+		return result, errors.Join(errBrowser, err)
 	}
 	scanPath := filepath.Join(cfg.StateDir, "scan.json")
 	args := []string{"club404-export", "--headless", "--profile", cfg.Profile, "--out", scanPath}
@@ -123,21 +124,21 @@ func Sync(ctx context.Context, cfg Config, harvestDir string, runner Runner, now
 	_, _, runErr := runner.Run(ctx, harvestDir, binary, args...)
 	if runErr != nil {
 		result.Detail = "club404 browser scan failed: " + runErr.Error()
-		return result, runErr
+		return result, errors.Join(errBrowser, runErr)
 	}
 	data, readErr := os.ReadFile(scanPath)
 	if readErr != nil {
 		result.Detail = "club404 scan output is missing"
-		return result, readErr
+		return result, errors.Join(errBrowser, readErr)
 	}
 	var current export
 	if err := json.Unmarshal(data, &current); err != nil {
 		result.Detail = "club404 scan output is invalid"
-		return result, err
+		return result, errors.Join(errBrowser, err)
 	}
 	if err := validateExport(current, cfg); err != nil {
 		result.Detail = err.Error()
-		return result, err
+		return result, errors.Join(errBrowser, err)
 	}
 	previous := checkpoint{Items: map[string]item{}}
 	data, readErr = os.ReadFile(cfg.Checkpoint)

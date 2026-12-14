@@ -25,6 +25,8 @@ courses = []
 courses = []
 
 [club404]
+# Read-only fallback: Keychain service codex-study-lms, account club404-api:study.
+api_backup = false
 # Enable after authorizing a dedicated browser profile. With catalog enabled,
 # subjects may add sections not shown in the catalog; otherwise it is an allowlist.
 catalog = false

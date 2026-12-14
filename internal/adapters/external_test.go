@@ -447,3 +447,28 @@ func TestSmartLMSRetainsConfirmedPartialDeltaDespiteCollectorExit(t *testing.T) 
 		}
 	}
 }
+
+func TestSmartLMSDeferredDetailsBoundedAndVisible(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := config.Config{Updates: config.Updates{StateDir: t.TempDir()}, SmartLMS: config.SmartLMS{Courses: []config.SmartLMSCourse{{Slug: "a"}, {Slug: "b"}}}}
+	path := filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.json")
+	for _, duration := range []time.Duration{time.Hour, 0, 73 * time.Hour} {
+		due := now.Add(duration)
+		data, _ := json.Marshal(map[string]any{
+			"status": "no-changes", "generated_at": now, "subject_count": 2, "needs_analysis": false, "coverage_status": "complete",
+			"coverage": map[string]any{
+				"a": map[string]any{"version": 1, "status": "complete", "deferred_urls": []string{"one"}, "detail_refresh_due_at": now.Add(time.Hour * 3), "detail_max_age_hours": 72},
+				"b": map[string]any{"version": 1, "status": "complete", "deferred_urls": []string{"two", "three"}, "detail_refresh_due_at": due, "detail_max_age_hours": 72},
+			},
+		})
+		runner := &fakeRunner{writeReport: func() { writeLMSReport(t, path, data) }}
+		result, err := SyncSmartLMS(t.Context(), cfg, runner, false)
+		if duration == time.Hour {
+			if err != nil || result.DeferredCount != 3 || result.DetailRefreshDueAt == nil || !result.DetailRefreshDueAt.Equal(due) || result.NeedsAnalysis {
+				t.Fatalf("missing bounds: %+v %v", result, err)
+			}
+		} else if err == nil || result.Status != "incomplete" || !result.AnalysisDecisionKnown {
+			t.Fatalf("invalid deadline was accepted or lost academic state: %s", due)
+		}
+	}
+}

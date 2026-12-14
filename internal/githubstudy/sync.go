@@ -149,15 +149,9 @@ func Sync(ctx context.Context, cfg Config, client Client, now time.Time) (result
 		total += len(current.Records)
 		if current.Gap != "" {
 			gaps = append(gaps, key+": "+current.Gap)
-			if current.Gap != old.Gap {
-				changes = append(changes, "- Coverage gap: "+key+": "+current.Gap)
-			}
 			continue
 		}
 		healthy++
-		if old.Gap != "" {
-			changes = append(changes, "- Coverage restored: "+key)
-		}
 		ids := make([]string, 0, len(current.Records))
 		for id := range current.Records {
 			ids = append(ids, id)
@@ -187,7 +181,9 @@ func Sync(ctx context.Context, cfg Config, client Client, now time.Time) (result
 			}
 		}
 	}
+	// Availability is reported separately; only record changes require review.
 	result.NeedsAnalysis = len(changes) > 0
+	result.AnalysisDecisionKnown = true
 	result.Status = "no-changes"
 	if baseline {
 		result.Status = "baseline"

@@ -92,20 +92,18 @@ func runHistory(args []string) error {
 	days := []historyDay{}
 	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
 		coverage := "unrecorded"
+		var latest collectionRun
 		for _, run := range runs {
-			if run.StartedAt.In(moscow).Format("2006-01-02") == day.Format("2006-01-02") {
-				if !run.FullScope {
-					if coverage == "unrecorded" {
-						coverage = "targeted-only"
-					}
-					continue
-				}
-				if run.Status == "complete" {
-					coverage = "complete"
-				} else if coverage != "complete" {
-					coverage = "partial"
-				}
+			if run.StartedAt.In(moscow).Format("2006-01-02") != day.Format("2006-01-02") {
+				continue
 			}
+			coverage = "targeted-only"
+			if run.FullScope && run.StartedAt.After(latest.StartedAt) {
+				latest = run
+			}
+		}
+		if latest.FullScope {
+			coverage = effectiveCollection(latest, runs).Status
 		}
 		days = append(days, historyDay{Date: day.Format("2006-01-02"), Coverage: coverage})
 	}

@@ -1,7 +1,9 @@
 package config
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -11,7 +13,8 @@ import (
 )
 
 type Config struct {
-	Manual struct {
+	ScopeHash string `toml:"-"`
+	Manual    struct {
 		InboxDir string `toml:"inbox_dir"`
 	} `toml:"manual"`
 	GitHub     githubstudy.Config `toml:"github"`
@@ -137,9 +140,15 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("resolve config path: %w", err)
 	}
 	var cfg Config
-	if _, err := toml.DecodeFile(abs, &cfg); err != nil {
+	body, err := os.ReadFile(abs)
+	if err == nil {
+		err = toml.Unmarshal(body, &cfg)
+	}
+	if err != nil {
 		return Config{}, fmt.Errorf("read config %s: %w", abs, err)
 	}
+	// Include adapter-only TOML settings and relative path resolution.
+	cfg.ScopeHash = fmt.Sprintf("%x", sha256.Sum256(append([]byte(filepath.Dir(abs)+"\x00"), body...)))
 	base := filepath.Dir(abs)
 	cfg.ConfigPath = abs
 	cfg.Paths.StateDir = resolve(base, defaultString(cfg.Paths.StateDir, ".study_state"))

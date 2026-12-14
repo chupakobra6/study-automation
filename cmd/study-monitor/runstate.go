@@ -6,19 +6,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/chupakobra6/study-automation/internal/monitor"
 )
 
 type collectedSource struct {
-	Name           string `json:"name"`
-	Status         string `json:"status"`
-	DurationMillis int64  `json:"duration_ms"`
-	Detail         string `json:"detail,omitempty"`
+	DeferredCount      int        `json:"deferred_count,omitempty"`
+	DetailRefreshDueAt *time.Time `json:"detail_refresh_due_at,omitempty"`
+	Attempts           int        `json:"attempts,omitempty"`
+	FirstStatus        string     `json:"first_status,omitempty"`
+	RecoveryRunID      string     `json:"recovery_run_id,omitempty"`
+	Name               string     `json:"name"`
+	Status             string     `json:"status"`
+	DurationMillis     int64      `json:"duration_ms"`
+	Detail             string     `json:"detail,omitempty"`
 }
 
 type collectionRun struct {
+	ScopeHash  string            `json:"scope_hash,omitempty"`
+	FullStatus string            `json:"-"`
 	Version    int               `json:"version"`
 	ID         string            `json:"id"`
 	StartedAt  time.Time         `json:"started_at"`
@@ -47,11 +55,18 @@ func applyCollectionProgress(run collectionRun, progress monitor.Progress) colle
 			continue
 		}
 		if progress.Phase == "started" {
+			if progress.Attempt > 1 {
+				run.Sources[i].FirstStatus = run.Sources[i].Status
+			}
+			run.Sources[i].Attempts = progress.Attempt
 			run.Sources[i].Status = "running"
 		} else if progress.Phase == "finished" {
+			run.Sources[i].DeferredCount = progress.DeferredCount
+			run.Sources[i].DetailRefreshDueAt = progress.DetailRefreshDueAt
 			run.Sources[i].Status = progress.Status
-			run.Sources[i].DurationMillis = progress.Duration.Milliseconds()
-			if progress.Status == "failed" || progress.Status == "blocked" || progress.Status == "incomplete" {
+			run.Sources[i].DurationMillis += progress.Duration.Milliseconds()
+			run.Sources[i].Detail = ""
+			if monitor.Failed(progress.Status) {
 				run.Sources[i].Detail = progress.Detail
 			}
 		}
@@ -148,7 +163,90 @@ func loadCollectionRun(dir string) (collectionRun, error) {
 	if run.Version != 1 || run.ID == "" || run.StartedAt.IsZero() {
 		return run, errors.New("invalid collection state: missing version, ID or start time")
 	}
-	return run, nil
+	if !run.FullScope || run.FinishedAt == nil || !allSourcesFinished(run.Sources) {
+		return run, nil
+	}
+	// Only immutable runs that started after this full pass can supersede it.
+	// Limit file reads to the two UTC dates intersecting its Moscow day.
+	moscow, _ := time.LoadLocation("Europe/Moscow")
+	day := run.StartedAt.In(moscow)
+	end := time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, moscow)
+	paths, err := filepath.Glob(filepath.Join(dir, "????????T*.json"))
+	if err != nil {
+		return run, err
+	}
+	var targeted []collectionRun
+	for _, path := range paths {
+		id := strings.TrimSuffix(filepath.Base(path), ".json")
+		if id <= run.ID || id >= end.UTC().Format("20060102T150405.000000000Z") {
+			continue
+		}
+		body, e := os.ReadFile(path)
+		if e != nil {
+			return run, e
+		}
+		var later collectionRun
+		if e := json.Unmarshal(body, &later); e != nil {
+			return run, e
+		}
+		if later.Version != 1 || later.ID != id || later.StartedAt.IsZero() {
+			return run, fmt.Errorf("invalid collection record: %s", id)
+		}
+		targeted = append(targeted, later)
+	}
+	return effectiveCollection(run, targeted), nil
+}
+
+func effectiveCollection(run collectionRun, later []collectionRun) collectionRun {
+	if !run.FullScope || run.FinishedAt == nil || !allSourcesFinished(run.Sources) {
+		return run
+	}
+	run.FullStatus = run.Status
+	run.Sources = append([]collectedSource(nil), run.Sources...)
+	// A failure writing the combined report or queue is not source recovery.
+	infrastructureFailure := run.Status == "partial" && !strings.HasPrefix(run.Error, "monitoring failed: ")
+	moscow, _ := time.LoadLocation("Europe/Moscow")
+	day := run.StartedAt.In(moscow).Format("2006-01-02")
+	for _, update := range later {
+		if update.FullScope || update.ScopeHash != run.ScopeHash || update.FinishedAt == nil || update.StartedAt.Before(*run.FinishedAt) ||
+			update.StartedAt.In(moscow).Format("2006-01-02") != day || !allSourcesFinished(update.Sources) {
+			continue
+		}
+		for _, source := range update.Sources {
+			if !monitor.Failed(source.Status) {
+				if update.Status != "complete" {
+					continue
+				}
+				switch source.Status {
+				case "ok", "no-changes", "delta", "baseline", "reset", "complete":
+				default:
+					continue
+				}
+			}
+			for i, previous := range run.Sources {
+				if previous.Name != source.Name || previous.RecoveryRunID >= update.ID {
+					continue
+				}
+				source.RecoveryRunID = update.ID
+				run.Sources[i] = source
+			}
+		}
+	}
+	if !infrastructureFailure {
+		run.Error = ""
+		run.Status = "complete"
+		failures := []string{}
+		for _, source := range run.Sources {
+			if monitor.Failed(source.Status) {
+				failures = append(failures, source.Name+": "+source.Detail)
+			}
+		}
+		if len(failures) > 0 {
+			run.Status = "partial"
+			run.Error = (&monitor.RunError{Failures: failures}).Error()
+		}
+	}
+	return run
 }
 
 func collectionBrief(run collectionRun, err error, now time.Time) map[string]any {
@@ -161,7 +259,18 @@ func collectionBrief(run collectionRun, err error, now time.Time) map[string]any
 	status := map[string]any{"ready": ready, "date": run.StartedAt.In(moscow).Format("2006-01-02"), "status": run.Status, "run_id": run.ID, "full_scope": run.FullScope, "sources": run.Sources}
 	if run.FinishedAt != nil {
 		status["duration_ms"] = run.FinishedAt.Sub(run.StartedAt).Milliseconds()
+		status["finished_at"] = *run.FinishedAt
 	}
+	if run.FullScope {
+		status["full_status"] = defaultValue(run.FullStatus, run.Status)
+	}
+	failed := []string{}
+	for _, source := range run.Sources {
+		if monitor.Failed(source.Status) {
+			failed = append(failed, source.Name)
+		}
+	}
+	status["failed_sources"] = failed
 	if run.Error != "" {
 		status["error"] = run.Error
 	}

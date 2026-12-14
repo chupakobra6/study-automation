@@ -53,3 +53,72 @@ func TestCollectionRunPreservesFailedSourceAndCompletedPeers(t *testing.T) {
 		t.Fatalf("single-source diagnostic should not replace full collection: %+v", status)
 	}
 }
+
+func TestDailyRecoveryUsesEachLatestFinishedSourceWithoutRewritingHistory(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 1, 1, 19, 0, 0, 0, time.UTC)
+	save := func(at time.Time, full bool, states ...collectedSource) collectionRun {
+		run := newCollectionRun(at, nil, full)
+		run.Sources = states
+		var err error
+		for _, source := range states {
+			if monitor.Failed(source.Status) {
+				err = &monitor.RunError{Failures: []string{"transport offline"}}
+			}
+		}
+		run = finishCollectionRun(run, err, at.Add(time.Second))
+		if err := saveCollectionRun(dir, run, true); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	first := save(start, true, collectedSource{Name: "lms", Status: "failed"}, collectedSource{Name: "mail", Status: "incomplete"})
+	save(start.Add(time.Minute), false, collectedSource{Name: "mail", Status: "delta"})
+	save(start.Add(time.Minute*2), false, collectedSource{Name: "lms", Status: "pending"})
+	run, err := loadCollectionRun(dir)
+	if err != nil || run.Status != "partial" || run.Sources[1].Status != "delta" || run.Sources[0].Status != "failed" {
+		t.Fatalf("partial=%+v %v", run, err)
+	}
+	lms := save(start.Add(3*time.Minute), false, collectedSource{Name: "lms", Status: "no-changes"})
+	save(start.Add(2*time.Hour), false, collectedSource{Name: "mail", Status: "failed"})
+	run, err = loadCollectionRun(dir)
+	status := collectionBrief(run, err, start.Add(5*time.Minute))
+	if err != nil || status["ready"] != true || status["full_status"] != "partial" || status["status"] != "complete" || run.ID != first.ID || run.Sources[0].RecoveryRunID != lms.ID || run.Error != "" {
+		t.Fatalf("unexpected recovery: %+v %v", status, err)
+	}
+	save(start.Add(time.Hour), false, collectedSource{Name: "mail", Status: "blocked"})
+	run, err = loadCollectionRun(dir)
+	if err != nil || run.Status != "partial" || run.Sources[1].Status != "blocked" {
+		t.Fatalf("lost a newer failure: %+v %v", run, err)
+	}
+	save(start.Add(70*time.Minute), true, collectedSource{Name: "mail", Status: "failed"})
+	run, err = loadCollectionRun(dir)
+	if err != nil || run.Status != "partial" || run.Sources[0].RecoveryRunID != "" {
+		t.Fatalf("old success reused: %+v %v", run, err)
+	}
+}
+
+func TestFullSyncErrorEndsWithMatchingLaunchMarker(t *testing.T) {
+	run := collectionRun{ID: "example", FullScope: true, Status: "partial"}
+	err := finishSyncLog(nil, run, errors.New("source error"))
+	if err == nil || err.Error() != "source error\ncollection_run_id=example phase=finished full_scope=true status=partial" {
+		t.Fatalf("launchd log suffix: %v", err)
+	}
+}
+
+func TestRecoveryMustMatchTheOriginalCollectionScope(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(24 * time.Hour)
+	base := collectionRun{FullScope: true, ScopeHash: "entire-plan", StartedAt: t0, Status: "partial", Error: "monitoring failed: offline", FinishedAt: &t0, Sources: []collectedSource{{Name: "lms", Status: "failed"}}}
+	t1 := t0.Add(time.Minute)
+	update := collectionRun{ID: "B", ScopeHash: "one-course", StartedAt: t1, Status: "complete", FinishedAt: &t1, Sources: []collectedSource{{Name: "lms", Status: "no-changes"}}}
+	if effectiveCollection(base, []collectionRun{update}).Status != "partial" {
+		t.Fatal("narrower results closed a wider gap")
+	}
+	update.ScopeHash = base.ScopeHash
+	for _, status := range []string{"paused", "unknown"} {
+		update.Sources[0].Status = status
+		if effectiveCollection(base, []collectionRun{update}).Status != "partial" {
+			t.Fatalf("invalid recovery status: %s", status)
+		}
+	}
+}

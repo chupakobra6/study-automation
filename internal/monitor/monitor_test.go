@@ -246,3 +246,93 @@ func TestSourceTimeoutPersistsFailureAndContinuesWithFreshDeadline(t *testing.T)
 		t.Fatalf("timeout was not durable: %+v", report.Pending)
 	}
 }
+
+func TestParallelLanesRetryOnlyTransientFailuresAndPreserveBothDeltas(t *testing.T) {
+	dir := t.TempDir()
+	ready, release := make(chan struct{}), make(chan struct{})
+	slowCalls, fastCalls, badCalls := 0, 0, 0
+	var progress []Progress
+	observe := func(p Progress) { progress = append(progress, p) }
+	slowPath := filepath.Join(dir, "slow.md")
+	sources := []Source{
+		{Name: "smart_lms", ReportPath: slowPath, Background: true, RetryDelay: time.Millisecond, Progress: observe, Sync: func(ctx context.Context) (Result, error) {
+			slowCalls++
+			if slowCalls == 1 {
+				close(ready)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return Result{}, ctx.Err()
+				}
+				if err := os.WriteFile(slowPath, []byte("Confirmed part A"), 0600); err != nil {
+					return Result{}, err
+				}
+				return Result{Status: "incomplete", NeedsAnalysis: true, Detail: "course B missing"}, nil
+			}
+			if err := os.WriteFile(slowPath, []byte("Confirmed part B"), 0600); err != nil {
+				return Result{}, err
+			}
+			return Result{Status: "delta", NeedsAnalysis: true}, nil
+		}},
+		{Name: "peer", ReportPath: filepath.Join(dir, "peer.md"), RetryDelay: time.Millisecond, Progress: observe, Sync: func(ctx context.Context) (Result, error) {
+			fastCalls++
+			select {
+			case <-ready:
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			}
+			close(release)
+			return Result{Status: "no-changes"}, nil
+		}},
+		{Name: "mail", ReportPath: filepath.Join(dir, "mail.md"), RetryDelay: time.Millisecond, Progress: observe, Sync: func(context.Context) (Result, error) {
+			badCalls++
+			return Result{Status: "failed", Detail: "invalid_grant"}, nil
+		}},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	report, err := Run(ctx, sources, filepath.Join(dir, "combined.md"), filepath.Join(dir, "queue"), time.Now())
+	if !IsRunError(err) || !strings.Contains(err.Error(), "mail: invalid_grant") || strings.Contains(err.Error(), "smart_lms") || slowCalls != 2 || fastCalls != 1 || badCalls != 1 || len(progress) != 8 {
+		t.Fatalf("calls=%d/%d/%d progress=%+v err=%v", slowCalls, fastCalls, badCalls, progress, err)
+	}
+	if report.Pending.Pending != 2 || len(report.Pending.Failures) != 1 || report.Pending.Failures[0].Source != "mail" {
+		t.Fatalf("queue=%+v", report.Pending)
+	}
+	for i, item := range report.Pending.Items {
+		body, err := os.ReadFile(item.ReportPath)
+		if err != nil || string(body) != []string{"Confirmed part A", "Confirmed part B"}[i] {
+			t.Fatalf("lost or reordered part %d: %s (%v)", i, body, err)
+		}
+	}
+}
+
+func TestBoundedRecoveryAndTargetedSync(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, detail string
+		retry                bool
+		want                 int
+	}{
+		{"network", "failed", "context deadline exceeded", true, 2},
+		{"targeted", "failed", "context deadline exceeded", false, 1},
+		{"github", "partial", "503 bad gateway", true, 2},
+		{"blocked", "blocked", "timeout", true, 1},
+		{"mail", "incomplete", "pending_items=1", true, 1},
+		{"manual", "failed", "timeout", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			calls := 0
+			source := Source{Name: tc.name, ReportPath: filepath.Join(dir, "source.md"), Sync: func(ctx context.Context) (Result, error) {
+				calls++
+				return Result{Status: tc.status, Detail: tc.detail}, nil
+			}}
+			if tc.retry {
+				source.RetryDelay = time.Millisecond
+			}
+			report, err := Run(t.Context(), []Source{source}, filepath.Join(dir, "combined.md"), filepath.Join(dir, "queue"), time.Now())
+			if !IsRunError(err) || calls != tc.want || report.Pending.Pending != 0 || len(report.Pending.Failures) != 1 {
+				t.Fatalf("attempts=%d report=%+v err=%v", calls, report, err)
+			}
+		})
+	}
+}

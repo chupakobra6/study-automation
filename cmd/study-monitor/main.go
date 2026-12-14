@@ -22,6 +22,7 @@ import (
 	"github.com/chupakobra6/study-automation/internal/gmail"
 	"github.com/chupakobra6/study-automation/internal/maildata"
 	"github.com/chupakobra6/study-automation/internal/monitor"
+	"github.com/chupakobra6/study-automation/internal/queue"
 	"github.com/chupakobra6/study-automation/internal/schedule"
 	"github.com/chupakobra6/study-automation/internal/yandexmail"
 )
@@ -338,6 +339,13 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 		return nil
 	}
 	runner := adapters.OSRunner{}
+	store, err := queue.Open(cfg.Monitoring.QueueDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	started := time.Now()
+	lmsRunner := adapters.OSRunner{CollectionID: started.UTC().Format("20060102T150405.000000000Z")}
 	sources := []monitor.Source{
 		{Name: "gmail", ReportPath: cfg.Gmail.LatestReport, Sync: func(ctx context.Context) (monitor.Result, error) {
 			report, err := collectGmail(ctx, cfg)
@@ -368,12 +376,12 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 			result, err := adapters.SyncTelegram(ctx, cfg, runner, false)
 			return monitor.Result{Source: result.Source, Status: result.Status, Detail: result.Detail, Added: result.Added, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "telegram-latest.md")}, err
 		}},
-		{Name: "smart_lms", ReportPath: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md"), Timeout: 45 * time.Minute, Sync: func(ctx context.Context) (monitor.Result, error) {
-			result, err := adapters.SyncSmartLMS(ctx, cfg, runner, false)
-			return monitor.Result{Source: result.Source, Status: result.Status, Detail: result.Detail, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md")}, err
+		{Name: "smart_lms", ReportPath: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md"), Timeout: 45 * time.Minute, Background: true, Sync: func(ctx context.Context) (monitor.Result, error) {
+			result, err := adapters.SyncSmartLMS(ctx, cfg, lmsRunner, false)
+			return monitor.Result{DeferredCount: result.DeferredCount, DetailRefreshDueAt: result.DetailRefreshDueAt, Source: result.Source, Status: result.Status, Detail: result.Detail, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "smart_lms-latest.md")}, err
 		}},
 		{Name: "netology", ReportPath: filepath.Join(cfg.Updates.StateDir, "netology-latest.md"), Sync: func(ctx context.Context) (monitor.Result, error) {
-			result, err := adapters.SyncNetology(ctx, cfg, runner, false)
+			result, err := adapters.SyncNetology(ctx, cfg, lmsRunner, false)
 			return monitor.Result{Source: result.Source, Status: result.Status, Detail: result.Detail, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Report: filepath.Join(cfg.Updates.StateDir, "netology-latest.md")}, err
 		}},
 	}
@@ -402,13 +410,17 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 		}
 		sources = selectedSources
 	}
-	started := time.Now()
 	run := newCollectionRun(started, sources, *selected == "")
+	run.ScopeHash = cfg.ScopeHash
 	runsDir := collectionDir(cfg.Paths.StateDir)
 	if err := saveCollectionRun(runsDir, run, false); err != nil {
 		return fmt.Errorf("record collection start: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "collection_run_id=%s phase=started full_scope=%t\n", run.ID, run.FullScope)
 	for i := range sources {
+		if run.FullScope {
+			sources[i].RetryDelay = 15 * time.Second
+		}
 		sources[i].Progress = func(progress monitor.Progress) {
 			printSyncProgress(progress)
 			run = applyCollectionProgress(run, progress)
@@ -417,7 +429,7 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	report, runErr := monitor.Run(ctx, sources, cfg.Monitoring.LatestReport, cfg.Monitoring.QueueDir, started)
+	report, runErr := monitor.RunLocked(ctx, sources, cfg.Monitoring.LatestReport, store, started)
 	run = finishCollectionRun(run, runErr, time.Now())
 	if err := saveCollectionRun(runsDir, run, true); err != nil {
 		runErr = errors.Join(runErr, fmt.Errorf("record collection result: %w", err))
@@ -426,7 +438,17 @@ func runUnifiedSync(ctx context.Context, args []string) error {
 		fmt.Printf("%-12s %-10s %s\n", result.Source, result.Status, result.Detail)
 	}
 	fmt.Printf("analysis_needed=%t pending_count=%d\ncombined report: %s\n", report.NeedsAnalysis, report.Pending.Pending, report.Path)
-	return runErr
+	return finishSyncLog(os.Stderr, run, runErr)
+}
+
+// main prints returned errors. Keep the final marker after the diagnostic.
+func finishSyncLog(output io.Writer, run collectionRun, runErr error) error {
+	marker := fmt.Sprintf("collection_run_id=%s phase=finished full_scope=%t status=%s", run.ID, run.FullScope, run.Status)
+	if runErr != nil {
+		return fmt.Errorf("%w\n%s", runErr, marker)
+	}
+	fmt.Fprintln(output, marker)
+	return nil
 }
 
 func printSyncProgress(progress monitor.Progress) {

@@ -8,12 +8,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chupakobra6/study-automation/internal/queue"
 )
 
 type Result struct {
+	DeferredCount         int
+	DetailRefreshDueAt    *time.Time
 	Source                string
 	Status                string
 	Detail                string
@@ -30,17 +33,22 @@ type Source struct {
 	Name       string
 	ReportPath string
 	Timeout    time.Duration
+	Background bool
+	RetryDelay time.Duration
 	Sync       func(context.Context) (Result, error)
 	Progress   func(Progress)
 }
 
 type Progress struct {
-	Source   string
-	Phase    string
-	Status   string
-	Detail   string
-	Timeout  time.Duration
-	Duration time.Duration
+	DeferredCount      int
+	DetailRefreshDueAt *time.Time
+	Source             string
+	Phase              string
+	Attempt            int
+	Status             string
+	Detail             string
+	Timeout            time.Duration
+	Duration           time.Duration
 }
 
 type Report struct {
@@ -66,43 +74,131 @@ func Run(ctx context.Context, sources []Source, reportPath, queueDir string, now
 		return report, err
 	}
 	defer store.Close()
+	return RunLocked(ctx, sources, reportPath, store, now)
+}
+
+// RunLocked holds the caller's queue lease through the last progress update.
+// Two sequential lanes overlap only independent source profiles. Their queue
+// entries and report paths are disjoint; callbacks may share the same journal.
+func RunLocked(ctx context.Context, sources []Source, reportPath string, store *queue.Store, now time.Time) (Report, error) {
+	report := Report{GeneratedAt: now.UTC(), Path: reportPath}
 	if err := store.Recover(); err != nil {
 		return report, fmt.Errorf("recover pending source report: %w", err)
 	}
-	failures := make([]string, 0)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
+	var primary, background []int
+	names, paths := map[string]bool{}, map[string]bool{}
+	for i, source := range sources {
+		path, err := filepath.Abs(source.ReportPath)
+		if err != nil {
 			return report, err
 		}
-		if err := store.Start(source.Name, source.ReportPath, now); err != nil {
-			return report, fmt.Errorf("prepare durable source %s: %w", source.Name, err)
+		if names[source.Name] || paths[path] {
+			return report, fmt.Errorf("duplicate source or report path: %s", source.Name)
 		}
-		notify(source, Progress{Source: source.Name, Phase: "started", Timeout: sourceTimeout(source)})
-		started := time.Now()
-		result, err := syncSource(ctx, source)
-		result.DurationMillis = time.Since(started).Milliseconds()
-		if result.Source == "" {
+		names[source.Name], paths[path] = true, true
+		if source.Background {
+			background = append(background, i)
+		} else {
+			primary = append(primary, i)
+		}
+	}
+	results := make([]Result, len(sources))
+	var mu sync.Mutex
+	progress := func(source Source, p Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		notify(source, p)
+	}
+	// Leave time for the scheduled review. Never truncate the first pass.
+	retryDeadline := time.Now().Add(55 * time.Minute)
+	lane := func(indices []int) error {
+		type retry struct {
+			index int
+			after time.Time
+		}
+		var retries []retry
+		collect := func(i, attempt int) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			source := sources[i]
+			startedAt := now
+			if attempt > 1 {
+				startedAt = time.Now()
+				source.Timeout = min(sourceTimeout(source), time.Until(retryDeadline))
+				if source.Timeout <= 0 {
+					return nil
+				}
+			}
+			if err := store.Start(source.Name, source.ReportPath, startedAt); err != nil {
+				return fmt.Errorf("prepare durable source %s: %w", source.Name, err)
+			}
+			progress(source, Progress{Source: source.Name, Phase: "started", Attempt: attempt, Timeout: sourceTimeout(source)})
+			started := time.Now()
+			result, err := syncSource(ctx, source)
+			result.DurationMillis = time.Since(started).Milliseconds()
 			result.Source = source.Name
-		}
-		failed := err != nil || result.Status == "failed" || result.Status == "blocked" || result.Status == "incomplete"
-		if failed {
-			if result.Status == "" {
+			if err != nil && !Failed(result.Status) || result.Status == "" {
 				result.Status = "failed"
 			}
-			if result.Detail == "" {
+			failed := Failed(result.Status)
+			if failed && result.Detail == "" {
 				if err != nil {
 					result.Detail = err.Error()
 				} else {
 					result.Detail = "source reported " + result.Status
 				}
 			}
-			failures = append(failures, fmt.Sprintf("%s: %s", source.Name, result.Detail))
+			results[i] = result
+			if err := store.Complete(queue.Outcome{Source: source.Name, Status: result.Status, Detail: result.Detail, Added: result.Added, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Failed: failed}); err != nil {
+				return fmt.Errorf("preserve source %s in pending queue: %w", source.Name, err)
+			}
+			progress(source, Progress{Source: source.Name, Phase: "finished", DeferredCount: result.DeferredCount, DetailRefreshDueAt: result.DetailRefreshDueAt, Attempt: attempt, Status: result.Status, Detail: result.Detail, Duration: time.Duration(result.DurationMillis) * time.Millisecond})
+			if attempt == 1 && source.RetryDelay > 0 && retryable(result, err) {
+				retries = append(retries, retry{i, time.Now().Add(source.RetryDelay)})
+			}
+			return nil
+		}
+		for _, i := range indices {
+			if err := collect(i, 1); err != nil {
+				return err
+			}
+		}
+		for _, r := range retries {
+			if !r.after.Before(retryDeadline) || !time.Now().Before(retryDeadline) {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(r.after)):
+			}
+			if err := collect(r.index, 2); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var err error
+	if len(background) > 0 && len(primary) > 0 {
+		done := make(chan error, 1)
+		go func() { done <- lane(background) }()
+		err = errors.Join(lane(primary), <-done)
+	} else {
+		err = lane(append(primary, background...))
+	}
+	var failures []string
+	for _, result := range results {
+		if result.Source == "" {
+			continue
 		}
 		report.Results = append(report.Results, result)
-		if err := store.Complete(queue.Outcome{Source: source.Name, Status: result.Status, Detail: result.Detail, Added: result.Added, Attachments: result.Attachments, RequiredEvidence: result.RequiredEvidence, NeedsAnalysis: result.NeedsAnalysis, AnalysisDecisionKnown: result.AnalysisDecisionKnown, Failed: failed}); err != nil {
-			return report, fmt.Errorf("preserve source %s in pending queue: %w", source.Name, err)
+		if Failed(result.Status) {
+			failures = append(failures, fmt.Sprintf("%s: %s", result.Source, result.Detail))
 		}
-		notify(source, Progress{Source: source.Name, Phase: "finished", Status: result.Status, Detail: result.Detail, Duration: time.Duration(result.DurationMillis) * time.Millisecond})
+	}
+	if err != nil {
+		return report, err
 	}
 	report.Pending, err = store.Summary(10, time.Now())
 	if err != nil {
@@ -116,6 +212,41 @@ func Run(ctx context.Context, sources []Source, reportPath, queueDir string, now
 		return report, &RunError{Failures: failures}
 	}
 	return report, nil
+}
+
+func Failed(status string) bool {
+	switch status {
+	case "failed", "partial", "blocked", "incomplete":
+		return true
+	}
+	return false
+}
+
+// Retry only transport failures and incomplete browser scans. Item-level mail
+// backoff, permanent authorization/configuration failures and manual work have
+// their own recovery conditions.
+func retryable(r Result, cause error) bool {
+	if !Failed(r.Status) || (r.Status == "blocked" && r.Source != "github") || r.Source == "manual" {
+		return false
+	}
+	detail := strings.ToLower(r.Detail)
+	if cause != nil {
+		detail += " " + strings.ToLower(cause.Error())
+	}
+	for _, s := range []string{"invalid_grant", "unauthorized", "forbidden", "credential", "authentication", "allowlist", "password", "rate limit", "flood_wait", "permission denied", "http 401", "http 403", "http 429", "captcha", "login required", "unrecognized arguments", "max_pages", "max pages"} {
+		if strings.Contains(detail, s) {
+			return false
+		}
+	}
+	if r.Status == "incomplete" {
+		return r.Source == "club404" || r.Source == "netology" || r.Source == "smart_lms"
+	}
+	for _, s := range []string{"deadline exceeded", "timeout", "timed out", "connection reset", "connection refused", "temporary failure", "temporarily unavailable", "network is unreachable", "no such host", "unexpected eof", "bad gateway", "http 502", "http 503", "http 504", "browser scan failed"} {
+		if strings.Contains(detail, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // Sync runs synchronously: its writes must finish before the queue snapshots

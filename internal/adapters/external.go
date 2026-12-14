@@ -18,6 +18,8 @@ import (
 )
 
 type Result struct {
+	DeferredCount         int
+	DetailRefreshDueAt    *time.Time
 	Source                string
 	Status                string
 	Detail                string
@@ -33,11 +35,14 @@ type CommandRunner interface {
 	Run(ctx context.Context, dir, name string, args ...string) (stdout, stderr string, err error)
 }
 
-type OSRunner struct{}
+type OSRunner struct{ CollectionID string }
 
-func (OSRunner) Run(ctx context.Context, dir, name string, args ...string) (string, string, error) {
+func (r OSRunner) Run(ctx context.Context, dir, name string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	if r.CollectionID != "" {
+		cmd.Env = append(os.Environ(), "STUDY_MONITOR_COLLECTION_ID="+r.CollectionID)
+	}
 	// Browser wrappers spawn children that inherit stdout/stderr. Kill the whole
 	// isolated process group on cancellation, then bound pipe cleanup as well.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -173,6 +178,9 @@ func SyncSmartLMS(ctx context.Context, cfg config.Config, runner CommandRunner, 
 	result, err := syncLMS(ctx, cfg, runner, dryRun, "smart_lms", "Smart LMS", cfg.SmartLMS.Courses, cfg.SmartLMS.CatalogScan)
 	if err == nil && result.Status != "paused" {
 		result.Detail = cfg.SmartLMS.Scope() + " synchronized"
+		if result.DeferredCount > 0 {
+			result.Detail += fmt.Sprintf("; static details deferred=%d; refresh_due_at=%s", result.DeferredCount, result.DetailRefreshDueAt.UTC().Format(time.RFC3339))
+		}
 	}
 	return result, err
 }
@@ -213,10 +221,13 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 			Status string `json:"status"`
 		} `json:"catalog"`
 		Coverage map[string]struct {
-			Version    int      `json:"version"`
-			Status     string   `json:"status"`
-			StopReason string   `json:"stop_reason"`
-			Remaining  []string `json:"remaining_urls"`
+			Version            int        `json:"version"`
+			Status             string     `json:"status"`
+			StopReason         string     `json:"stop_reason"`
+			Remaining          []string   `json:"remaining_urls"`
+			Deferred           []string   `json:"deferred_urls"`
+			DetailRefreshDueAt *time.Time `json:"detail_refresh_due_at"`
+			DetailMaxAgeHours  int        `json:"detail_max_age_hours"`
 		} `json:"coverage"`
 	}
 	if err == nil {
@@ -225,6 +236,7 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 	if err == nil && (report.NeedsAnalysis == nil || report.GeneratedAt.Before(started) || report.SubjectCount != len(courses) || (report.Status != "baseline" && report.Status != "delta" && report.Status != "no-changes")) {
 		err = fmt.Errorf("missing, stale or incomplete %s delta report", label)
 	}
+	var detailGap string
 	if err == nil {
 		coverageStatus := "complete"
 		for _, course := range courses {
@@ -235,6 +247,17 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 			}
 			if coverage.Status == "unknown" || (coverage.Status == "partial" && coverageStatus == "complete") {
 				coverageStatus = coverage.Status
+			}
+			if n := len(coverage.Deferred); n > 0 {
+				due := coverage.DetailRefreshDueAt
+				if source != "smart_lms" || due == nil || coverage.DetailMaxAgeHours != 72 || !due.After(report.GeneratedAt) || due.After(report.GeneratedAt.Add(72*time.Hour)) {
+					detailGap = fmt.Sprintf("invalid %s detail refresh deadline", label)
+					continue
+				}
+				result.DeferredCount += n
+				if result.DetailRefreshDueAt == nil || due.Before(*result.DetailRefreshDueAt) {
+					result.DetailRefreshDueAt = due
+				}
 			}
 		}
 		if catalogScan {
@@ -270,9 +293,12 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 	result.NeedsAnalysis = *report.NeedsAnalysis
 	result.Attachments = len(report.ReviewRequired)
 	result.RequiredEvidence = report.ReviewRequired
-	if report.CoverageStatus != "complete" {
+	if report.CoverageStatus != "complete" || detailGap != "" {
 		result.Status = "incomplete"
 		var gaps []string
+		if detailGap != "" {
+			gaps = append(gaps, detailGap)
+		}
 		for _, course := range courses {
 			coverage := report.Coverage[course.Slug]
 			if coverage.Status != "complete" {
@@ -281,6 +307,15 @@ func syncLMS(ctx context.Context, cfg config.Config, runner CommandRunner, dryRu
 		}
 		if catalogScan && report.Catalog.Status != "complete" {
 			gaps = append(gaps, "enrolled-course catalog: unconfirmed; continue collection")
+		}
+		// Classify known permanent adapter failures without copying browser logs
+		// (which may contain private URLs) into the collector's public diagnostics.
+		lower := strings.ToLower(stderr)
+		for _, reason := range []string{"captcha", "invalid_grant", "authentication", "credential", "unrecognized arguments", "login required", "permission denied", "password", "unauthorized", "forbidden", "rate limit"} {
+			if strings.Contains(lower, reason) {
+				gaps = append(gaps, reason)
+				break
+			}
 		}
 		result.Detail = strings.Join(gaps, "; ")
 		return result, errors.New(result.Detail)

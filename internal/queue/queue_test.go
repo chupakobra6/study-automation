@@ -302,12 +302,12 @@ func TestRestartReplaysCompletedInflightExactlyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pending inflight
-	if err := readJSON(filepath.Join(dir, "inflight.json"), &pending); err != nil {
+	if err := readJSON(s.inflightPath("mail"), &pending); err != nil {
 		t.Fatal(err)
 	}
 	pending.Outcome = &Outcome{Source: "mail", Status: "delta", Added: 1}
 	pending.Report = []byte("Exact report committed before enqueue.\n")
-	if err := writeJSON(filepath.Join(dir, "inflight.json"), pending); err != nil {
+	if err := writeJSON(s.inflightPath("mail"), pending); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -316,7 +316,7 @@ func TestRestartReplaysCompletedInflightExactlyOnce(t *testing.T) {
 		t.Fatalf("restart=%+v err=%v", summary, err)
 	}
 	// A crash after immutable event publication but before marker removal replays the same ID.
-	if err := writeJSON(filepath.Join(dir, "inflight.json"), pending); err != nil {
+	if err := writeJSON(s.inflightPath("mail"), pending); err != nil {
 		t.Fatal(err)
 	}
 	again, err := Summarize(dir, 10, time.Now())
@@ -357,4 +357,42 @@ func TestConcurrentWriterFailsFastAndClosedLockCanBeReopened(t *testing.T) {
 		t.Fatal(err)
 	}
 	third.Close()
+}
+
+func TestRecoveryDrainsAllInterruptedSourcesExactlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mail", "lms"} {
+		path := filepath.Join(dir, name+".md")
+		if err := s.Start(name, path, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("Delta "+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(s.inflightPath("mail"), filepath.Join(dir, "inflight.json")); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for i := 0; i < 2; i++ {
+		summary, err := Summarize(dir, 10, time.Now())
+		if err != nil || summary.Pending != 2 || summary.BySource["mail"] != 1 || summary.BySource["lms"] != 1 {
+			t.Fatalf("restart %d: %+v %v", i, summary, err)
+		}
+	}
+}
+
+func TestMissingPendingMetadataCannotLookLikeAnEmptyQueue(t *testing.T) {
+	dir := t.TempDir()
+	id := strings.Repeat("a", 32) + "-report"
+	if err := os.MkdirAll(filepath.Join(dir, "events", id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Summarize(dir, 10, time.Now()); err == nil {
+		t.Fatal("missing event metadata was silently ignored")
+	}
 }

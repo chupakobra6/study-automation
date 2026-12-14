@@ -140,8 +140,24 @@ func TestPartialFailureRetainsSnapshotAndDoesNotBlockOtherSources(t *testing.T) 
 	}
 	delete(f.fail, "repos/course/tasks/issues?state=all&per_page=100")
 	recovered, err := Sync(context.Background(), cfg, client, now.Add(3*time.Hour))
-	if err != nil || !recovered.NeedsAnalysis {
+	if err != nil || recovered.NeedsAnalysis || recovered.Status != "no-changes" {
 		t.Fatalf("recovery: %+v %v", recovered, err)
+	}
+}
+
+func TestCoverageAloneDoesNotCreateStudyWork(t *testing.T) {
+	cfg := testConfig(t)
+	f := newFixture(t)
+	f.seed()
+	client := Client{Get: f.get}
+	now := time.Now()
+	if _, err := Sync(t.Context(), cfg, client, now); err != nil {
+		t.Fatal(err)
+	}
+	f.fail["repos/course/tasks/issues?state=all&per_page=100"] = errors.New("GitHub HTTP 503")
+	result, err := Sync(t.Context(), cfg, client, now.Add(time.Hour))
+	if err == nil || result.Status != "partial" || result.NeedsAnalysis {
+		t.Fatalf("outage became coursework: %+v %v", result, err)
 	}
 }
 

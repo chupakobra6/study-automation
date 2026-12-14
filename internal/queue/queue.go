@@ -127,6 +127,11 @@ func Open(dir string) (*Store, error) {
 
 func (s *Store) Close() error { return s.lock.Close() }
 
+// Independent collectors share the writer lock, never an inflight record.
+func (s *Store) inflightPath(source string) string {
+	return filepath.Join(s.dir, "inflight-"+digest([]byte(source))+".json")
+}
+
 func (s *Store) Start(source, reportPath string, now time.Time) error {
 	if source == "" {
 		return errors.New("queue source is required")
@@ -139,7 +144,7 @@ func (s *Store) Start(source, reportPath string, now time.Time) error {
 		return err
 	}
 	reportPath = absoluteReport
-	if _, err := os.Stat(filepath.Join(s.dir, "inflight.json")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(s.inflightPath(source)); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return err
 		}
@@ -153,12 +158,12 @@ func (s *Store) Start(source, reportPath string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(s.dir, "inflight.json"), inflight{ID: id, Source: source, ReportPath: reportPath, BeforeHash: digest(data), StartedAt: now.UTC()})
+	return writeJSON(s.inflightPath(source), inflight{ID: id, Source: source, ReportPath: reportPath, BeforeHash: digest(data), StartedAt: now.UTC()})
 }
 
 func (s *Store) Complete(outcome Outcome) error {
 	var pending inflight
-	if err := readJSON(filepath.Join(s.dir, "inflight.json"), &pending); err != nil {
+	if err := readJSON(s.inflightPath(outcome.Source), &pending); err != nil {
 		return err
 	}
 	if outcome.Source != pending.Source {
@@ -170,24 +175,38 @@ func (s *Store) Complete(outcome Outcome) error {
 	}
 	pending.Outcome, pending.Report = &outcome, body
 	// Persist the result and exact report together before publishing an event.
-	if err := writeJSON(filepath.Join(s.dir, "inflight.json"), pending); err != nil {
+	if err := writeJSON(s.inflightPath(outcome.Source), pending); err != nil {
 		return err
 	}
-	return s.finish(pending, false)
+	return s.finish(s.inflightPath(outcome.Source), pending, false)
 }
 
 // Recover must run before any collector can replace a source's latest report.
 func (s *Store) Recover() error {
-	var pending inflight
-	err := readJSON(filepath.Join(s.dir, "inflight.json"), &pending)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	// Includes unfinished work from the single-slot layout.
+	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return err
 	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "inflight.json" && !(strings.HasPrefix(name, "inflight-") && strings.HasSuffix(name, ".json")) {
+			continue
+		}
+		if err := s.recoverSlot(filepath.Join(s.dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) recoverSlot(path string) error {
+	var pending inflight
+	if err := readJSON(path, &pending); err != nil {
+		return err
+	}
 	if pending.Outcome != nil {
-		return s.finish(pending, false)
+		return s.finish(path, pending, false)
 	}
 	body, err := readReport(pending.ReportPath)
 	if err != nil {
@@ -196,15 +215,15 @@ func (s *Store) Recover() error {
 	if len(body) > 0 && digest(body) != pending.BeforeHash {
 		pending.Report = body
 		pending.Outcome = &Outcome{Source: pending.Source, Status: "recovered", Detail: "Source run was interrupted; inspect the preserved report before acknowledging", NeedsAnalysis: true}
-		if err := s.finish(pending, true); err != nil {
+		if err := s.finish(path, pending, true); err != nil {
 			return err
 		}
 		return nil
 	}
-	return s.clearInflight()
+	return s.clearInflight(path)
 }
 
-func (s *Store) finish(pending inflight, recovered bool) error {
+func (s *Store) finish(path string, pending inflight, recovered bool) error {
 	outcome := *pending.Outcome
 	state := sourceState{Source: outcome.Source}
 	statePath := filepath.Join(s.dir, "sources", digest([]byte(outcome.Source))+".json")
@@ -253,11 +272,11 @@ func (s *Store) finish(pending inflight, recovered bool) error {
 	if err := writeJSON(statePath, state); err != nil {
 		return err
 	}
-	return s.clearInflight()
+	return s.clearInflight(path)
 }
 
-func (s *Store) clearInflight() error {
-	if err := os.Remove(filepath.Join(s.dir, "inflight.json")); err != nil {
+func (s *Store) clearInflight(path string) error {
+	if err := os.Remove(path); err != nil {
 		return err
 	}
 	return syncDir(s.dir)
@@ -321,32 +340,48 @@ func (s *Store) Summary(limit int, now time.Time) (Summary, error) {
 		limit = 10
 	}
 	result := Summary{BySource: map[string]int{}, Items: []Item{}, Failures: []Failure{}}
-	if err := s.retireOperationalEvents(now); err != nil {
-		return result, err
-	}
 	acks, err := s.acknowledged()
 	if err != nil {
 		return result, err
 	}
-	paths, err := filepath.Glob(filepath.Join(s.dir, "events", "*", "item.json"))
-	if err != nil {
+	dir := filepath.Join(s.dir, "events")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, err
 	}
-	for _, path := range paths {
-		if strings.HasPrefix(filepath.Base(filepath.Dir(path)), ".") {
+	var operational []Item
+	for _, entry := range entries {
+		id := entry.Name()
+		if strings.HasPrefix(id, ".") {
 			continue
 		}
+		if _, ok := acks[id]; ok {
+			continue
+		}
+		if !entry.IsDir() || !validID(id) {
+			return result, fmt.Errorf("invalid queue event: %s", id)
+		}
+		path := filepath.Join(dir, id, "item.json")
 		var item Item
 		if err := readJSON(path, &item); err != nil {
 			return result, err
 		}
-		if _, ok := acks[item.ID]; ok {
+		if item.ID != id {
+			return result, fmt.Errorf("queue item ID mismatch: %s", id)
+		}
+		if item.Kind == "failure" || item.Kind == "recovery" {
+			operational = append(operational, item)
 			continue
 		}
 		result.Pending++
 		result.BySource[item.Source]++
 		item.Detail = compactDetail(item.Detail)
 		result.Items = append(result.Items, item)
+	}
+	if len(operational) > 0 {
+		if err := s.retireOperationalEvents(operational, now); err != nil {
+			return result, err
+		}
 	}
 	sort.Slice(result.Items, func(i, j int) bool {
 		if result.Items[i].CreatedAt.Equal(result.Items[j].CreatedAt) {
@@ -381,7 +416,7 @@ func (s *Store) Summary(limit int, now time.Time) (Summary, error) {
 		}
 		reviewBytes += len(body)
 	}
-	paths, err = filepath.Glob(filepath.Join(s.dir, "sources", "*.json"))
+	paths, err := filepath.Glob(filepath.Join(s.dir, "sources", "*.json"))
 	if err != nil {
 		return result, err
 	}
@@ -402,36 +437,12 @@ func (s *Store) Summary(limit int, now time.Time) (Summary, error) {
 
 // Historical availability events remain immutable, but a machine receipt
 // removes them from academic review. Current health lives in source state.
-func (s *Store) retireOperationalEvents(now time.Time) error {
-	acked, err := s.acknowledged()
-	if err != nil {
-		return err
-	}
-	paths, err := filepath.Glob(filepath.Join(s.dir, "events", "*", "item.json"))
-	if err != nil {
-		return err
-	}
+func (s *Store) retireOperationalEvents(items []Item, now time.Time) error {
 	ids := []string{}
 	sources := map[string]bool{}
-	for _, path := range paths {
-		if strings.HasPrefix(filepath.Base(filepath.Dir(path)), ".") {
-			continue
-		}
-		var item Item
-		if err := readJSON(path, &item); err != nil {
-			return err
-		}
-		if item.Kind != "failure" && item.Kind != "recovery" {
-			continue
-		}
-		if _, exists := acked[item.ID]; exists {
-			continue
-		}
+	for _, item := range items {
 		ids = append(ids, item.ID)
 		sources[item.Source] = true
-	}
-	if len(ids) == 0 {
-		return nil
 	}
 	sort.Strings(ids)
 	sourceNames := make([]string, 0, len(sources))
